@@ -64,6 +64,18 @@ SELECT (approx_top_k(x, 1) EXPORT_STATE)::STRUCT(k UBIGINT, "values" STRUCT("val
 ----
 [{'value': a, 'count': 2}, {'value': b, 'count': 1}]
 
+# the filter is exported empty until a value is counted in it: k = 1 monitors 3 values
+query III
+SELECT n, len(f), list_sum(f) FROM (
+	SELECT n, (approx_top_k(x, 1) EXPORT_STATE)::STRUCT(k UBIGINT, "values" STRUCT("value" BIGINT, "count" UBIGINT)[], "filter" UBIGINT[])."filter" f
+	FROM range(1, 5) t1(n), range(n) t2(x) GROUP BY n
+) ORDER BY n;
+----
+1	0	NULL
+2	0	NULL
+3	0	NULL
+4	32	1
+
 # grouped aggregation matches the regular aggregate
 statement ok
 CREATE TABLE dummy AS SELECT range % 10 g, 'val' || (range % 3)::VARCHAR v FROM range(100);
@@ -196,6 +208,16 @@ SELECT finalize(to_aggregate_state({
 }, 'approx_top_k', ['VARCHAR', 'BIGINT']));
 ----
 <REGEX>:Invalid Input Error: Invalid approx_top_k state - the filter must be empty.*
+
+# an empty filter needs a valid k
+statement error
+SELECT finalize(to_aggregate_state({
+	'k': 0::UBIGINT,
+	'values': []::STRUCT("value" VARCHAR, "count" UBIGINT)[],
+	'filter': []::UBIGINT[]
+}, 'approx_top_k', ['VARCHAR', 'BIGINT']));
+----
+<REGEX>:Invalid Input Error: Invalid approx_top_k state - the k value must be > 0.*
 
 # an imported state with zero values finalizes to NULL
 query I

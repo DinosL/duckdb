@@ -178,6 +178,18 @@ SELECT count(*) FROM (
 ----
 0
 
+# a state copied into another thread's hash table grows from that table's arena
+statement ok
+SET threads=4;
+
+statement ok
+CREATE TABLE grow AS SELECT i % 10000 AS g, i // 10000 AS v FROM range(200000) r(i);
+
+query I
+SELECT count(*) FROM (SELECT g, approx_top_k(v, 10) x FROM grow GROUP BY g) WHERE len(x) = 10;
+----
+10000
+
 # the window segment tree combines two full 16-row sketches, then updates with raw rows that the merged filter must not admit early
 query I
 SELECT approx_top_k(v, 1) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM (
@@ -185,3 +197,25 @@ SELECT approx_top_k(v, 1) OVER (ORDER BY i ROWS UNBOUNDED PRECEDING) FROM (
 ) QUALIFY i = 38;
 ----
 [a]
+
+# a state pays for the values it holds, not for k. 2000 states with k = 1000 and one value each fit in 50MB
+statement ok
+SET memory_limit='50MB';
+
+query II
+SELECT count(*), count(*) FILTER (t IS DISTINCT FROM [k]) FROM (
+	SELECT i % 2000 AS k, approx_top_k(i % 2000, 1000) t FROM range(4000) t(i) GROUP BY k
+);
+----
+2000	0
+
+# a state that grows past 16 values doubles instead of jumping to 3 * k
+statement ok
+SET memory_limit='100MB';
+
+query II
+SELECT count(*), count(*) FILTER (len(t) = 20) FROM (
+	SELECT i % 10000 AS g, approx_top_k(i // 10000, 100) t FROM range(200000) r(i) GROUP BY g
+);
+----
+10000	10000

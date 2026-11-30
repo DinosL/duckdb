@@ -5,6 +5,7 @@
 #include "core_functions/aggregate/histogram_helpers.hpp"
 #include "core_functions/aggregate/holistic_functions.hpp"
 #include "duckdb/common/arena_containers/arena_vector.hpp"
+#include "duckdb/function/aggregate/minmax_n_helpers.hpp"
 
 namespace duckdb {
 
@@ -39,6 +40,9 @@ struct ApproxTopKValue {
 };
 
 struct InternalApproxTopKState {
+	//! The stored values a new state allocates when the number of values it receives is not known
+	static constexpr idx_t INITIAL_STORED_CAPACITY = 16;
+
 	explicit InternalApproxTopKState(ArenaAllocator &allocator) : values(allocator), filter(allocator) {
 	}
 
@@ -53,9 +57,12 @@ struct InternalApproxTopKState {
 	idx_t lookup_count = 0;
 	idx_t k = 0;
 	idx_t capacity = 0;
+	//! The stored values and the lookup table grow up to capacity, so a state pays for the values it holds
+	idx_t stored_capacity = 0;
 	idx_t filter_mask = 0;
 
-	void Initialize(ArenaAllocator &allocator, idx_t kval) {
+	//! Allocates room for initial_values values, the stored values grow as more are added
+	void Initialize(ArenaAllocator &allocator, idx_t kval, idx_t initial_values = INITIAL_STORED_CAPACITY) {
 		static constexpr idx_t MONITORED_VALUES_RATIO = 3;
 		static constexpr idx_t FILTER_RATIO = 8;
 
@@ -65,25 +72,61 @@ struct InternalApproxTopKState {
 			throw InvalidInputException("Requested 'k' (%d) is bigger than accepted max (%d)", kval, MAX_APPROX_K);
 		}
 		capacity = kval * MONITORED_VALUES_RATIO;
-		// the stored values are constructed when they are first used
-		stored_values = reinterpret_cast<ApproxTopKValue *>(
-		    allocator.AllocateAligned(MaxValue<idx_t>(capacity, 1) * sizeof(ApproxTopKValue)));
-		values.reserve(capacity);
-
-		// at most half of the lookup table is ever used, so probing always ends at an empty slot
-		const idx_t lookup_size = NextPowerOfTwo(capacity * 2);
-		lookup_mask = lookup_size - 1;
-		lookup = reinterpret_cast<uint32_t *>(allocator.AllocateAligned(lookup_size * sizeof(uint32_t)));
-		memset(lookup, 0, lookup_size * sizeof(uint32_t));
-
 		// we scale the filter based on the amount of values we are monitoring
-		idx_t filter_size = NextPowerOfTwo(capacity * FILTER_RATIO);
-		filter_mask = filter_size - 1;
-		filter.resize(filter_size);
+		filter_mask = NextPowerOfTwo(capacity * FILTER_RATIO) - 1;
+		Grow(allocator, MinValue(MaxValue<idx_t>(initial_values, 1), capacity));
+	}
+
+	//! Grows the stored values and the lookup table to hold at least required values. Allocates from the caller's
+	//! arena. A state copied from another hash table keeps the vectors of that table's arena
+	void Grow(ArenaAllocator &allocator, idx_t required) {
+		// past capacity / 16 values, grow straight to the capacity. Bounds both the abandoned arrays and the jump
+		static constexpr idx_t GROW_TO_CAPACITY_DIVISOR = 16;
+		auto new_capacity = stored_capacity;
+		auto new_stored_values =
+		    GrowHeap(allocator, stored_values, new_capacity, capacity, required, GROW_TO_CAPACITY_DIVISOR);
+		unsafe_arena_vector<reference<ApproxTopKValue>> new_values(allocator);
+		new_values.reserve(new_capacity);
+		for (auto &val : values) {
+			new_values.push_back(new_stored_values[&val.get() - stored_values]);
+		}
+		// at most half of the lookup table is ever used, so probing always ends at an empty slot
+		const idx_t lookup_size = NextPowerOfTwo(new_capacity * 2);
+		auto new_lookup = reinterpret_cast<uint32_t *>(allocator.AllocateAligned(lookup_size * sizeof(uint32_t)));
+		memset(new_lookup, 0, lookup_size * sizeof(uint32_t));
+
+		stored_values = new_stored_values;
+		stored_capacity = new_capacity;
+		values = std::move(new_values);
+		lookup = new_lookup;
+		lookup_mask = lookup_size - 1;
+		lookup_count = 0;
+		for (auto &val : values) {
+			Insert(val);
+		}
+	}
+
+	//! Constructs the next stored value
+	ApproxTopKValue &AppendValue(ArenaAllocator &allocator) {
+		D_ASSERT(values.size() < capacity);
+		if (values.size() == stored_capacity) {
+			Grow(allocator, values.size() + 1);
+		}
+		auto &val = *new (stored_values + values.size()) ApproxTopKValue();
+		val.index = values.size();
+		values.push_back(val);
+		return val;
+	}
+
+	//! Allocates the filter from the caller's arena when it is first used
+	void InitializeFilter(ArenaAllocator &allocator) {
+		if (filter.empty()) {
+			filter = unsafe_arena_vector<idx_t>(filter_mask + 1, 0, allocator);
+		}
 	}
 
 	uint32_t SlotId(const ApproxTopKValue &value) const {
-		D_ASSERT(&value >= stored_values && &value < stored_values + capacity);
+		D_ASSERT(&value >= stored_values && &value < stored_values + stored_capacity);
 		return UnsafeNumericCast<uint32_t>(&value - stored_values);
 	}
 
@@ -99,7 +142,7 @@ struct InternalApproxTopKState {
 
 	//! Insert a value whose key is known to be absent
 	void Insert(ApproxTopKValue &value) {
-		D_ASSERT(lookup_count < capacity);
+		D_ASSERT(lookup_count < stored_capacity);
 		idx_t pos = value.str_val.hash & lookup_mask;
 		while (lookup[pos] != 0) {
 			pos = (pos + 1) & lookup_mask;
@@ -166,15 +209,14 @@ struct InternalApproxTopKState {
 		if (values.size() < capacity) {
 			D_ASSERT(increment > 0);
 			// we can always add this entry
-			auto &val = *new (stored_values + values.size()) ApproxTopKValue();
-			val.index = values.size();
-			values.push_back(val);
+			AppendValue(aggr_input.allocator);
 		}
 		auto &value = values.back().get();
 		if (value.count > 0) {
 			// the capacity is reached - replace the entry with the lowest count
 			// erase it from the lookup table (before CopyValue overwrites its hash and data)
 			// and set the filter for the minimum value back to the current minimum value
+			InitializeFilter(aggr_input.allocator);
 			filter[value.str_val.hash & filter_mask] = value.count;
 			Erase(value);
 		}
@@ -184,13 +226,14 @@ struct InternalApproxTopKState {
 	}
 
 	//! Returns true if an unmonitored input is only counted in the filter
-	bool FilterInput(const ApproxTopKString &input) {
+	bool FilterInput(const ApproxTopKString &input, ArenaAllocator &allocator) {
 		if (values.size() < capacity) {
 			return false;
 		}
 		// instead of monitoring the value immediately, we add to its slot in the filter
 		// ONLY when the filter slot reaches the current min count, we start monitoring the value
 		// this speeds up the algorithm as switching monitor values means we need to erase/insert in the hash table
+		InitializeFilter(allocator);
 		auto &filter_value = filter[input.hash & filter_mask];
 		if (filter_value + 1 < values.back().get().count) {
 			filter_value++;
@@ -268,7 +311,7 @@ struct ApproxTopKOperation {
 		if (entry) {
 			// the input is monitored - increment the count
 			state.IncrementCount(*entry);
-		} else if (!state.FilterInput(topk_string)) {
+		} else if (!state.FilterInput(topk_string, aggr_input.allocator)) {
 			// the input is not monitored and passes the filter - start monitoring it
 			state.InsertOrReplaceEntry(topk_string, aggr_input);
 		}
@@ -287,7 +330,7 @@ struct ApproxTopKOperation {
 		if (!aggr_target.state || aggr_target.state->values.empty()) {
 			min_target = 0;
 			aggr_target.state = aggr_input.allocator.Make<InternalApproxTopKState>(aggr_input.allocator);
-			aggr_target.state->Initialize(aggr_input.allocator, source.k);
+			aggr_target.state->Initialize(aggr_input.allocator, source.k, source.values.size());
 		} else {
 			if (source.k != aggr_target.state->k) {
 				throw NotImplementedException("Approx Top K - cannot combine approx_top_K with different k values. "
@@ -314,9 +357,12 @@ struct ApproxTopKOperation {
 			target.IncrementCount(val, increment);
 		}
 		// copy over the filter before evicting, so an evicted value sets its slot to its merged count
-		D_ASSERT(source.filter.size() == target.filter.size());
-		for (idx_t filter_idx = 0; filter_idx < source.filter.size(); filter_idx++) {
-			target.filter[filter_idx] += source.filter[filter_idx];
+		if (!source.filter.empty()) {
+			target.InitializeFilter(aggr_input.allocator);
+			D_ASSERT(source.filter.size() == target.filter.size());
+			for (idx_t filter_idx = 0; filter_idx < source.filter.size(); filter_idx++) {
+				target.filter[filter_idx] += source.filter[filter_idx];
+			}
 		}
 		// now for each entry in source, if it is not tracked by the target, at the target minimum
 		for (auto &source_entry : source.values) {
@@ -556,9 +602,15 @@ void ApproxTopKImportState(AggregateImportInputData &input) {
 		    FlatVector::IsNull(filter_lists, i)) {
 			throw InvalidInputException("Invalid approx_top_k state - the k, values and filter cannot be NULL");
 		}
+		if (k_data[i] == 0) {
+			throw InvalidInputException("Invalid approx_top_k state - the k value must be > 0");
+		}
 		auto &target = *allocator.Make<InternalApproxTopKState>(allocator);
-		target.Initialize(allocator, k_data[i]);
-		if (value_entries[i].length > target.capacity || filter_entries[i].length != target.filter.size()) {
+		target.Initialize(allocator, k_data[i], value_entries[i].length);
+		// an empty filter is all zero
+		const auto filter_length = filter_entries[i].length;
+		if (value_entries[i].length > target.capacity ||
+		    (filter_length != 0 && filter_length != target.filter_mask + 1)) {
 			throw InvalidInputException("Invalid approx_top_k state - "
 			                            "the values/filter sizes do not match the k value");
 		}
@@ -570,10 +622,7 @@ void ApproxTopKImportState(AggregateImportInputData &input) {
 				throw InvalidInputException("Invalid approx_top_k state - the state values cannot be NULL");
 			}
 
-			auto &val = *new (target.stored_values + target.values.size()) ApproxTopKValue();
-			val.index = target.values.size();
-			target.values.push_back(val);
-
+			auto &val = target.AppendValue(allocator);
 			const auto &str_val = value_strings[sel_idx];
 			ApproxTopKString topk_string(str_val, Hash(str_val));
 			InternalApproxTopKState::CopyValue(val, topk_string, allocator);
@@ -597,11 +646,16 @@ void ApproxTopKImportState(AggregateImportInputData &input) {
 			if (FlatVector::IsNull(ListVector::GetChild(filter_lists), filter_entry_idx)) {
 				throw InvalidInputException("Invalid approx_top_k state - the filter values cannot be NULL");
 			}
-			target.filter[filter_idx] = filter_data[filter_entry_idx];
-			if (target.filter[filter_idx] != 0 && target.values.size() < target.capacity) {
+			const auto filter_value = filter_data[filter_entry_idx];
+			if (filter_value == 0) {
+				continue;
+			}
+			if (target.values.size() < target.capacity) {
 				throw InvalidInputException(
 				    "Invalid approx_top_k state - the filter must be empty unless the state holds 3 * k values");
 			}
+			target.InitializeFilter(allocator);
+			target.filter[filter_idx] = filter_value;
 		}
 		target.Verify();
 		state.state = &target;

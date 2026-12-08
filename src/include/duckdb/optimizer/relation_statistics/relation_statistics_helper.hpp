@@ -51,6 +51,13 @@ struct TupleDomainRestrictionEstimate {
 	double groups;
 };
 
+struct ExpressionDomain {
+	//! The domains of the expression as a projected column
+	RelationColumnStats stats;
+	//! The child column a deterministic expression reads, null when it reads several columns or none
+	optional_ptr<const RelationColumnStats> input_column;
+};
+
 class RelationStatisticsHelper {
 public:
 	static constexpr double DEFAULT_SELECTIVITY = 0.2;
@@ -72,6 +79,10 @@ public:
 	                                                    const vector<ColumnBinding> &bindings);
 	static optional<RelationStats> ExtractProjectionStats(LogicalProjection &projection,
 	                                                      const RelationStats &child_stats, ClientContext &context);
+	//! Value domains of an expression over the child columns, empty when a referenced column is unknown
+	static optional<ExpressionDomain> ExtractExpressionDomain(Expression &expression, ColumnBinding binding,
+	                                                          const RelationColumnStatsLookup &child_columns,
+	                                                          CardinalityValue cardinality, ClientContext &context);
 	static optional<RelationStats> ExtractAggregationStats(LogicalAggregate &aggregate,
 	                                                       const RelationStats &child_stats, ClientContext &context);
 	//! Reuse the caller snapshot for aggregate input refinements.

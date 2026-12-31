@@ -1,8 +1,10 @@
 #include "duckdb/optimizer/relation_statistics/relation_statistics_helper.hpp"
 #include "duckdb/function/scalar_function_input.hpp"
+#include "duckdb/function/cast/cast_function_set.hpp"
 
 #include "duckdb/function/lambda_functions.hpp"
 #include "duckdb/common/types/hugeint.hpp"
+#include "duckdb/common/reference_map.hpp"
 #include "duckdb/common/type_visitor.hpp"
 #include "duckdb/common/types/value_map.hpp"
 #include "duckdb/common/operator/add.hpp"
@@ -265,6 +267,78 @@ static ExpressionBinding GetChildColumnBinding(Expression &expr) {
 	return result;
 }
 
+//! Whether a key is strictly monotone in every input (e.g. a + b), which usually keeps the values of each input
+static bool IsStrictInEveryInput(const Expression &expr, const CastFunctionSet &casts) {
+	switch (expr.GetExpressionClass()) {
+	case ExpressionClass::BOUND_COLUMN_REF:
+	case ExpressionClass::BOUND_CONSTANT:
+		return true;
+	case ExpressionClass::BOUND_FUNCTION:
+		break;
+	default:
+		return false;
+	}
+	auto &function = expr.Cast<BoundFunctionExpression>();
+	if (BoundCastExpression::IsCast(expr)) {
+		return !BoundCastExpression::IsTryCast(function) &&
+		       BoundCastExpression::CastIsInvertibleForEquality(casts, BoundCastExpression::SourceType(function),
+		                                                        expr.GetReturnType()) &&
+		       IsStrictInEveryInput(BoundCastExpression::Child(function), casts);
+	}
+	auto &args = function.GetChildren();
+	for (idx_t i = 0; i < args.size(); i++) {
+		if (args[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT &&
+		    !IsStrict(function.Function().GetArgProperties(i).monotonicity)) {
+			return false;
+		}
+		if (!IsStrictInEveryInput(*args[i], casts)) {
+			return false;
+		}
+	}
+	return !args.empty();
+}
+
+//! Take the largest total and current count over inputs not fixed to one value.
+//! Inputs must be distinct non-NULL columns with observed counts.
+static void TakeWidestInputDomains(const Expression &expression, const RelationColumnStatsLookup &child_columns,
+                                   DistinctCount &total_domain, DistinctCount &current_domain) {
+	optional_ptr<const RelationColumnStats> widest_total;
+	optional_ptr<const RelationColumnStats> widest_current;
+	// a column under two names shares one statistics object
+	reference_set_t<const BaseStatistics> inputs;
+	bool comparable = true;
+	ExpressionIterator::VisitExpression<BoundColumnRefExpression>(expression, [&](const BoundColumnRefExpression &ref) {
+		const auto column = child_columns.Find(ref.Binding());
+		if (!column || !column->base_stats || !inputs.insert(*column->base_stats).second ||
+		    column->base_stats->CanHaveNull() || !column->total_domain.IsObserved()) {
+			comparable = false;
+			return;
+		}
+		// an input that a predicate fixes to one value acts as a constant
+		const auto bound = column->semi_anti_join_domain_evidence.GetDomainBound();
+		if (bound.IsValid() && bound.GetIndex() <= 1) {
+			return;
+		}
+		if (!widest_total || column->total_domain.distinct_count > widest_total->total_domain.distinct_count) {
+			widest_total = column;
+		}
+		if (!widest_current) {
+			widest_current = column;
+			return;
+		}
+		const auto &current = column->current_domain.distinct_count;
+		const auto &widest = widest_current->current_domain.distinct_count;
+		if (current.GetIndex() > widest.GetIndex() || (current.GetIndex() == widest.GetIndex() && current > widest)) {
+			widest_current = column;
+		}
+	});
+	if (!comparable || !widest_total) {
+		return;
+	}
+	total_domain = widest_total->total_domain;
+	current_domain = widest_current->current_domain;
+}
+
 static bool IsMultiColumnExpression(const Expression &expression) {
 	column_binding_set_t bindings;
 	std::function<void(const Expression &)> collect = [&](const Expression &expr) {
@@ -460,6 +534,9 @@ optional<RelationStats> RelationStatisticsHelper::ExtractProjectionStats(Logical
 				// cap a derived key (cast or function) by the range of the expression
 				auto bound = DeriveExpressionDomain(expression, child_columns, context);
 				if (bound.IsValid()) {
+					if (IsStrictInEveryInput(expression, CastFunctionSet::Get(context))) {
+						TakeWidestInputDomains(expression, child_columns, distinct_count, current_domain);
+					}
 					if (bound.GetIndex() < distinct_count.distinct_count) {
 						// keep HLL/EXACT sources, SelectTotalDomain ranks them above MIN_MAX
 						auto source = distinct_count.source == DistinctCountSource::CARDINALITY

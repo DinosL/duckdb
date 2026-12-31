@@ -5837,3 +5837,32 @@ TEST_CASE("Tuple restriction costing removes only common alias dimensions", "[op
 	}
 	connection.Rollback();
 }
+
+TEST_CASE("Projection domain selection survives rounded ties", "[optimizer][relation_statistics]") {
+	DuckDB db;
+	Connection con(db);
+	REQUIRE_NO_FAIL(con.Query("CREATE TABLE t(a INTEGER, b INTEGER, c INTEGER)"));
+	con.BeginTransaction();
+	auto plan = PlanStatisticsQuery(con, "SELECT a+b+c, a+c+b FROM t");
+	auto &projection = plan->Cast<LogicalProjection>();
+	auto input = CreateStats(projection.children[0]->GetColumnBindings(), {3, 100, 1000}, 1000);
+	for (auto &column : input.columns) {
+		auto bounds = NumericStats::CreateUnknown(LogicalType::INTEGER);
+		bounds.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+		NumericStats::SetMin(bounds, Value::INTEGER(0));
+		NumericStats::SetMax(bounds, Value::INTEGER(1000));
+		column.base_stats = make_shared_ptr<BaseStatistics>(std::move(bounds));
+		column.total_domain.source = DistinctCountSource::HLL;
+		column.current_domain.source = DistinctCountSource::CARDINALITY;
+	}
+	input.columns[0].current_domain.distinct_count =
+	    CardinalityValue(4566650022153684.0) / CardinalityValue(4566650022153683.0) * 2;
+	input.columns[1].current_domain.distinct_count =
+	    CardinalityValue(8935141660703064.0) / CardinalityValue(8935141660703064.0) * 2;
+	input.columns[2].current_domain.distinct_count = 2;
+	auto result = RelationStatisticsHelper::ExtractProjectionStats(projection, input, *con.context);
+	REQUIRE(result);
+	CHECK(result->columns[0].total_domain.distinct_count.GetIndex() == 1000);
+	CHECK(result->columns[1].total_domain.distinct_count.GetIndex() == 1000);
+	con.Rollback();
+}

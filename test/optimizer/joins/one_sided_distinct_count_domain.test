@@ -260,3 +260,172 @@ query I
 SELECT count(*) FROM (SELECT od_pa.k, random() g FROM od_pa JOIN od_pb USING(k)) r JOIN od_dim USING(k);
 ----
 10000
+
+# A key strictly monotone in every input, like a - b, takes the counts of the input with the most values, b here.
+statement ok
+CREATE TABLE od_inputs AS
+SELECT (range % 2)::INTEGER a, 2 * range b, (range // 12) % 30 y, range % 12 m, (range % 7)::INTEGER d,
+       CASE WHEN range < 10 THEN range END n
+FROM range(100000);
+
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT a - b AS v FROM od_inputs) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~100,000 rows.*
+
+# A key that reads an input twice, like (a + b) - b, can have fewer values than that input.
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT (a + b) - b AS v FROM od_inputs) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~2 rows.*
+
+query II
+EXPLAIN WITH x AS MATERIALIZED (SELECT a, b AS j, b AS k FROM od_inputs)
+SELECT v, count(*) FROM (SELECT (a + j) - k AS v FROM x) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*~2 rows.*
+
+# Constant arguments do not need to be strictly monotone.
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT make_date(2000 + a, 1, 1) + d AS v FROM od_inputs) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~7 rows.*
+
+# A filter on y leaves m with the most values, a join reads the count of m.
+query II
+EXPLAIN WITH p AS MATERIALIZED (SELECT y + m AS v FROM od_inputs WHERE y = 10)
+SELECT count(*) FROM p p1 JOIN p p2 USING (v);
+----
+physical_plan	<REGEX>:(?s).*~915,046 rows.*
+
+# Only a predicate on the input fixes it, a filter on another column that leaves one estimated row does not.
+statement ok
+CREATE TABLE od_one AS SELECT range * 10 AS x, CASE WHEN range < 50 THEN 0 ELSE range END AS g FROM range(1000);
+
+statement ok
+CREATE TABLE od_two AS SELECT range AS y FROM range(2);
+
+statement ok
+CREATE TABLE od_hits AS
+SELECT CASE WHEN range < 20 THEN 0 WHEN range % 2 = 0 THEN 5 ELSE 9966 END::BIGINT AS k FROM range(10000);
+
+query II
+EXPLAIN SELECT count(*) FROM (SELECT y + x AS k FROM od_one CROSS JOIN od_two WHERE g = 0) p JOIN od_hits USING (k);
+----
+physical_plan	<REGEX>:(?s).*HASH_JOIN[^~]*~20 rows.*
+
+# Filters that fix every input to one value fix the key too, it keeps the count of its first input.
+query II
+EXPLAIN WITH p AS MATERIALIZED (SELECT m + y AS v FROM od_inputs WHERE m = 1 AND y = 10)
+SELECT count(*) FROM p p1 JOIN p p2 USING (v);
+----
+physical_plan	<REGEX>:(?s).*~915,046 rows.*
+
+# The range of the key caps the count it takes, 12 values of b here.
+statement ok
+CREATE TABLE od_capped AS SELECT 0::BIGINT a, range % 12 b FROM range(100000);
+
+query II
+EXPLAIN WITH p AS MATERIALIZED (SELECT a + b AS v FROM od_capped)
+SELECT count(*) FROM p p1 JOIN p p2 USING (v);
+----
+physical_plan	<REGEX>:(?s).*~833,333,333 rows.*
+
+statement ok
+CREATE TABLE od_few AS SELECT range % 4 a, (range // 4) % 100 b FROM range(10000);
+
+# The key takes the current count of a, which has the most values left, not that of b with the larger total.
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT a + b AS v FROM od_few WHERE b IN (1, 51)) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~4 rows.*
+
+# An input with two values left is not fixed, so a join reads the total of b.
+query II
+EXPLAIN WITH p AS MATERIALIZED (SELECT a + b AS v FROM od_few WHERE b IN (1, 51))
+SELECT count(*) FROM p p1 JOIN p p2 USING (v);
+----
+physical_plan	<REGEX>:(?s).*~40,816 rows.*
+
+# Current counts that round to the same value rank by that value, so the order of the inputs does not matter.
+statement ok
+CREATE TABLE od_small AS SELECT range AS b, range % 2 AS a, range % 3 AS c FROM range(10);
+
+statement ok
+CREATE VIEW od_rounded AS
+WITH p AS MATERIALIZED (
+    SELECT b FROM (SELECT b, b | a AS u FROM od_small ORDER BY b LIMIT 3) lp
+    JOIN (SELECT row_number() OVER () AS u FROM (FROM range(4) LIMIT 70 PERCENT)) rp USING (u))
+SELECT s.a, p.b, s.c FROM p CROSS JOIN od_small s;
+
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT a + b + c AS v FROM od_rounded) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~3 rows.*
+
+# Equal rounded counts rank by the exact count, which a GROUP BY over two keys reads.
+statement ok
+CREATE TABLE od_exact AS SELECT range % 2 AS a, 10 * ((range // 2) % 3) AS b, 100 * (range // 6) AS c FROM range(24);
+
+query II
+EXPLAIN SELECT x, j, count(*) FROM (SELECT a + b + c AS x FROM (FROM od_exact LIMIT 4)) CROSS JOIN range(100) r(j)
+GROUP BY x, j;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~200 rows.*
+
+query II
+EXPLAIN SELECT x, j, count(*) FROM (SELECT a + c + b AS x FROM (FROM od_exact LIMIT 4)) CROSS JOIN range(100) r(j)
+GROUP BY x, j;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~200 rows.*
+
+# A key that picks one of its inputs, like CASE, can have far fewer values than its widest input.
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT CASE WHEN m = 100 THEN b ELSE d::BIGINT END AS v FROM od_inputs) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~13 rows.*
+
+# So can a key over a function that never decreases, like year, or over a cast that merges values, like ::DATE.
+statement ok
+CREATE TABLE od_times AS
+SELECT CASE WHEN range % 2 = 0 THEN TIMESTAMP '1000-01-01' ELSE TIMESTAMP '3000-01-01' END + range * INTERVAL 1 second ts,
+       range % 12 m
+FROM range(100000);
+
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT m + year(ts) AS v FROM od_times) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~13 rows.*
+
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT m + (ts::DATE - DATE '2000-01-01') AS v FROM od_times) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~13 rows.*
+
+# A cast is looked through only when its input is strictly monotone too.
+query II
+EXPLAIN SELECT v, count(*) FROM (
+    SELECT CAST(CASE WHEN y = 100 THEN b::INTEGER ELSE m::INTEGER END AS BIGINT) + a AS v FROM od_inputs) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~29 rows.*
+
+# A NULL input makes the key NULL, so a mostly NULL n keeps the key from taking the count of b.
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT n + b AS v FROM od_inputs) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~3 rows.*
+
+# A min/max span counts a range, not values, so the sparse span of levelid does not set the count.
+query II
+EXPLAIN WITH p AS MATERIALIZED (SELECT s.s_store_sk + f.levelid AS v
+    FROM '{DATA_DIR}/parquet-testing/spark-store.parquet' s, '{DATA_DIR}/parquet-testing/filter_bug1391.parquet' f)
+SELECT count(*) FROM p p1 JOIN p p2 USING (v);
+----
+physical_plan	<REGEX>:(?s).*~1,149,894,252 rows.*
+
+# A span on any input keeps the count of the first input, also next to a column with an observed count.
+query II
+EXPLAIN SELECT v, count(*) FROM (SELECT s.s_store_sk + t.y AS v
+    FROM '{DATA_DIR}/parquet-testing/spark-store.parquet' s, od_two t) GROUP BY v;
+----
+physical_plan	<REGEX>:(?s).*GROUP_BY[^~]*~12 rows.*
